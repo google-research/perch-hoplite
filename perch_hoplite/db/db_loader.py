@@ -115,10 +115,18 @@ def duplicate_db(
 
 def create_new_usearch_db(
     db_path: str,
-    embedding_dim: int,
+    embedding_dim: int | None = None,
+    *,
+    use_embeddings: bool = True,
 ) -> sqlite_usearch_impl.SQLiteUSearchDB:
-  """Create a new USearch DB with the given path and embedding dimension."""
+  """Create a new SQLite/USearch DB (optionally without embeddings)."""
   epath.Path(db_path).parent.mkdir(parents=True, exist_ok=True)
+  if not use_embeddings:
+    return sqlite_usearch_impl.SQLiteUSearchDB.create(
+        db_path=db_path, use_embeddings=False
+    )
+  if embedding_dim is None:
+    raise ValueError('`embedding_dim` is required when `use_embeddings=True`.')
   usearch_cfg = sqlite_usearch_impl.get_default_usearch_config(embedding_dim)
   return sqlite_usearch_impl.SQLiteUSearchDB.create(
       db_path=db_path, usearch_cfg=usearch_cfg

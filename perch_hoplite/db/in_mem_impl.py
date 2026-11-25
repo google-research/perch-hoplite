@@ -16,21 +16,171 @@
 """In-memory database implementation."""
 
 import collections
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 import copy
 import dataclasses
 import datetime as dt
 import itertools
+import types
 from typing import Any, Literal
+
 from ml_collections import config_dict
 import numpy as np
 from perch_hoplite.db import datatypes
 from perch_hoplite.db import filter_utils
 from perch_hoplite.db import interface
+from perch_hoplite.db import score_chunk_storage
+from perch_hoplite.db import score_store
+
+_DEFAULT_TABLE_COLUMNS = types.MappingProxyType({
+    'deployments': frozenset(
+        {'id', 'name', 'project', 'latitude', 'longitude'}
+    ),
+    'recordings': frozenset({'id', 'filename', 'datetime', 'deployment_id'}),
+    'windows': frozenset({'id', 'recording_id', 'offsets'}),
+    'annotations': frozenset({
+        'id',
+        'recording_id',
+        'offsets',
+        'label',
+        'label_type',
+        'provenance',
+    }),
+})
+
+
+class _InMemoryScoreMetadataAdapter:  # pylint: disable=protected-access
+  """In-memory `ScoreMetadataAdapter` for `InMemoryGraphSearchDB`."""
+
+  def __init__(self, db: 'InMemoryGraphSearchDB') -> None:
+    self._db = db
+    self._chunks: dict[tuple[str, int], score_store.ScoreChunkRecord] = {}
+
+  @property
+  def readonly(self) -> bool:
+    return False
+
+  def has_score_chunks_table(self) -> bool:
+    """Returns True because in-memory chunk tracking is always initialized."""
+    return True
+
+  def ensure_score_chunks_table(self) -> None:
+    """No-op for in-memory chunk tracking."""
+    return None
+
+  def get_score_sets_metadata(self) -> dict[str, dict[str, Any]]:
+    """Returns persisted `score_sets` metadata from `hoplite_metadata`."""
+    try:
+      return self._db.get_metadata(
+          score_store.SCORE_SETS_METADATA_KEY
+      ).to_dict()
+    except KeyError:
+      return {}
+
+  def set_score_sets_metadata(
+      self, score_sets: Mapping[str, Mapping[str, Any]]
+  ) -> None:
+    """Persists `score_sets` metadata into `hoplite_metadata`."""
+    if not score_sets:
+      try:
+        self._db.remove_metadata(score_store.SCORE_SETS_METADATA_KEY)
+      except KeyError:
+        pass
+      return
+    self._db.insert_metadata(
+        score_store.SCORE_SETS_METADATA_KEY,
+        config_dict.ConfigDict({k: dict(v) for k, v in score_sets.items()}),
+    )
+
+  def get_score_chunks(
+      self,
+      score_set: str | None = None,
+      recording_ids: Sequence[int] | None = None,
+  ) -> Sequence[score_store.ScoreChunkRecord]:
+    """Returns matching `ScoreChunkRecord` entries in deterministic order."""
+    rec_id_set = (
+        {int(r) for r in recording_ids} if recording_ids is not None else None
+    )
+    matches = [
+        rec
+        for rec in self._chunks.values()
+        if (score_set is None or rec.score_set == score_set)
+        and (rec_id_set is None or rec.recording_id in rec_id_set)
+    ]
+    matches.sort(key=lambda r: (r.score_set, r.recording_id))
+    return matches
+
+  def get_score_chunks_by_path(
+      self,
+      score_set: str,
+      chunk_path: str,
+  ) -> Sequence[score_store.ScoreChunkRecord]:
+    """Returns all chunk records referencing `(score_set, chunk_path)`."""
+    return [
+        rec
+        for rec in self._chunks.values()
+        if rec.score_set == score_set and rec.chunk_path == chunk_path
+    ]
+
+  def upsert_score_chunks(
+      self, records: Sequence[score_store.ScoreChunkRecord]
+  ) -> None:
+    """Inserts or updates in-memory chunk metadata rows."""
+    for rec in records:
+      self._chunks[(rec.score_set, int(rec.recording_id))] = rec
+
+  def delete_score_chunks(
+      self,
+      *,
+      score_set: str | None = None,
+      recording_ids: Sequence[int] | None = None,
+  ) -> Sequence[score_store.ScoreChunkRecord]:
+    """Deletes and returns matching in-memory chunk metadata rows."""
+    to_delete = list(
+        self.get_score_chunks(score_set=score_set, recording_ids=recording_ids)
+    )
+    for rec in to_delete:
+      self._chunks.pop((rec.score_set, rec.recording_id), None)
+    return to_delete
+
+  def get_recording_deployment_map(
+      self,
+      recording_ids: Sequence[int],
+  ) -> dict[int, int | None]:
+    """Maps existing `recording_ids` to their `deployment_id` (or None)."""
+    result: dict[int, int | None] = {}
+    for rid in recording_ids:
+      rid_int = int(rid)
+      rec = self._db._recordings.get(rid_int)
+      if rec is not None:
+        result[rid_int] = rec.deployment_id
+    return result
+
+  def get_all_deployments(
+      self,
+      filter_dict: config_dict.ConfigDict | None = None,
+  ) -> Sequence[datatypes.Deployment]:
+    """Fetches deployments matching `filter_dict`."""
+    return self._db.get_all_deployments(filter=filter_dict)
+
+  def get_all_recordings(
+      self,
+      filter_dict: config_dict.ConfigDict | None = None,
+  ) -> Sequence[datatypes.Recording]:
+    """Fetches recordings matching `filter_dict`."""
+    return self._db.get_all_recordings(filter=filter_dict)
+
+  def get_valid_columns(self, table: str) -> set[str]:
+    """Returns built-in + extra column names for `table`."""
+    return set(_DEFAULT_TABLE_COLUMNS[table]) | set(
+        self._db.get_extra_table_columns().get(table, {}).keys()
+    )
 
 
 @dataclasses.dataclass
-class InMemoryGraphSearchDB(interface.HopliteDBInterface):
+class InMemoryGraphSearchDB(
+    score_store.ScoreStorageMixin, interface.HopliteDBInterface
+):
   """In-memory hoplite database."""
 
   # User-provided.
@@ -67,6 +217,15 @@ class InMemoryGraphSearchDB(interface.HopliteDBInterface):
   _next_recording_id: int = 1
   _next_window_id: int = 1
   _next_annotation_id: int = 1
+  _score_store: score_store.ScoreStore = dataclasses.field(
+      init=False, repr=False
+  )
+
+  def __post_init__(self) -> None:
+    self._score_store = score_store.ScoreStore(
+        adapter=_InMemoryScoreMetadataAdapter(self),
+        chunk_storage=score_chunk_storage.InMemoryScoreChunkStorage(),
+    )
 
   @classmethod
   def create(  # pyrefly: ignore[bad-override]
@@ -156,12 +315,15 @@ class InMemoryGraphSearchDB(interface.HopliteDBInterface):
     """Remove a deployment from the database."""
 
     deployment_id = int(deployment_id)
+    if deployment_id not in self._deployments:
+      raise KeyError(deployment_id)
 
     remove_recording_ids = [
         recording.id
         for recording in self._recordings.values()
         if recording.deployment_id == deployment_id
     ]
+    self._score_store.on_remove_deployment(remove_recording_ids)
     for recording_id in remove_recording_ids:
       self.remove_recording(recording_id)
     del self._deployments[deployment_id]
@@ -201,6 +363,10 @@ class InMemoryGraphSearchDB(interface.HopliteDBInterface):
     """Remove a recording from the database."""
 
     recording_id = int(recording_id)
+    if recording_id not in self._recordings:
+      raise KeyError(recording_id)
+
+    self._score_store.on_remove_recording(recording_id)
 
     remove_window_ids = [
         window.id

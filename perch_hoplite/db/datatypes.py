@@ -22,6 +22,7 @@ from typing import Any, Sequence, Union
 
 from ml_collections import config_dict
 import numpy as np
+import pandas as pd
 
 
 @dataclasses.dataclass(init=False, repr=False, eq=False)
@@ -262,6 +263,60 @@ class Annotation(DynamicInfo):
     return self.recording_id == other.recording_id and max(
         self.offsets[0], other.offsets[0]
     ) < min(self.offsets[1], other.offsets[1])
+
+
+@dataclasses.dataclass
+class ScoreBatch:
+  """A struct-of-arrays batch of per-window classifier scores.
+
+  Attributes:
+    deployment_ids: Length-N array of deployment IDs (may contain None if
+      recordings have no deployment).
+    recording_ids: Length-N int64 array of recording IDs.
+    start_times: Length-N float64 array of window start offsets in seconds.
+    end_times: Length-N float64 array of window end offsets in seconds.
+    scores: Shape `[N, len(class_labels)]` array of per-class scores.
+    class_labels: Ordered class labels corresponding to columns of `scores`.
+  """
+
+  deployment_ids: np.ndarray
+  recording_ids: np.ndarray
+  start_times: np.ndarray
+  end_times: np.ndarray
+  scores: np.ndarray
+  class_labels: Sequence[str]
+
+  def __len__(self) -> int:
+    return len(self.recording_ids)
+
+  def __getitem__(self, idx: int) -> dict[str, Any]:
+    """Get a single window's score data as a dictionary."""
+    n = len(self)
+    if idx < 0:
+      idx += n
+    if not 0 <= idx < n:
+      raise IndexError(
+          f"Index {idx} out of bounds for ScoreBatch of length {n}."
+      )
+    return {
+        "deployment_id": self.deployment_ids[idx],
+        "recording_id": self.recording_ids[idx],
+        "start_time": self.start_times[idx],
+        "end_time": self.end_times[idx],
+        "scores": self.scores[idx],
+        "class_labels": self.class_labels,
+    }
+
+  def to_pandas(self) -> pd.DataFrame:
+    """Convert this batch to a pandas DataFrame with one row per window."""
+    metadata_df = pd.DataFrame({
+        "deployment_id": self.deployment_ids,
+        "recording_id": self.recording_ids,
+        "start_time": self.start_times,
+        "end_time": self.end_times,
+    })
+    score_df = pd.DataFrame(self.scores, columns=list(self.class_labels))
+    return pd.concat([metadata_df, score_df], axis=1)
 
 
 @dataclasses.dataclass

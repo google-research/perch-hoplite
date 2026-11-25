@@ -16,7 +16,7 @@
 """SQLite database implementation using USearch for vector storage & search."""
 
 import collections
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 import dataclasses
 import datetime as dt
 import functools
@@ -31,7 +31,9 @@ import numpy as np
 from perch_hoplite.db import brutalism
 from perch_hoplite.db import datatypes
 from perch_hoplite.db import interface
+from perch_hoplite.db import score_chunk_storage
 from perch_hoplite.db import score_functions
+from perch_hoplite.db import score_store
 from perch_hoplite.db import search_results
 from perch_hoplite.db import sql_utils
 from perch_hoplite.db import usearch_store
@@ -120,8 +122,302 @@ sqlite3.register_converter('FLOAT_LIST', convert_float_list)
 sqlite3.register_converter('TIMESTAMP', convert_timestamp)
 
 
+_SQLITE_IN_BATCH_SIZE = 500
+_DEFAULT_TABLE_COLUMNS = {
+    'deployments': frozenset(
+        {'id', 'name', 'project', 'latitude', 'longitude'}
+    ),
+    'recordings': frozenset({'id', 'filename', 'datetime', 'deployment_id'}),
+    'windows': frozenset({'id', 'recording_id', 'offsets'}),
+    'annotations': frozenset({
+        'id',
+        'recording_id',
+        'offsets',
+        'label',
+        'label_type',
+        'provenance',
+    }),
+}
+
+
+class _SQLiteScoreMetadataAdapter:  # pylint: disable=protected-access
+  """SQLite-backed `ScoreMetadataAdapter` for `ScoreStore`."""
+
+  def __init__(self, db: 'SQLiteUSearchDB') -> None:
+    self._db = db
+    self._has_table_cached = False
+
+  @property
+  def readonly(self) -> bool:
+    return self._db._readonly
+
+  def has_score_chunks_table(self) -> bool:
+    """Returns whether `hoplite_score_chunks` exists in this SQLite DB."""
+    if self._has_table_cached:
+      return True
+    cursor = self._db._get_cursor()
+    cursor.execute(
+        """
+        SELECT name
+        FROM sqlite_master
+        WHERE name = ? AND type = 'table'
+        """,
+        (score_store.SCORE_CHUNKS_TABLE,),
+    )
+    if cursor.fetchone() is not None:
+      self._has_table_cached = True
+      return True
+    return False
+
+  def ensure_score_chunks_table(self) -> None:
+    """Lazily creates `hoplite_score_chunks` and its secondary index."""
+    if self._db._readonly:
+      raise RuntimeError(
+          'Cannot initialize score chunks table on a read-only database.'
+      )
+    if self.has_score_chunks_table():
+      return
+    cursor = self._db._get_cursor()
+    cursor.execute(f"""
+        CREATE TABLE IF NOT EXISTS {score_store.SCORE_CHUNKS_TABLE} (
+            score_set TEXT NOT NULL,
+            recording_id INTEGER NOT NULL REFERENCES recordings(id)
+                ON DELETE CASCADE,
+            chunk_path TEXT NOT NULL,
+            num_windows INTEGER NOT NULL,
+            PRIMARY KEY (score_set, recording_id)
+        )
+        """)
+    cursor.execute(f"""
+        CREATE INDEX IF NOT EXISTS idx_score_chunks_set_path
+        ON {score_store.SCORE_CHUNKS_TABLE}(score_set, chunk_path)
+        """)
+    self._has_table_cached = True
+
+  def get_score_sets_metadata(self) -> dict[str, dict[str, Any]]:
+    """Returns persisted `score_sets` metadata from `hoplite_metadata`."""
+    try:
+      return self._db.get_metadata(
+          score_store.SCORE_SETS_METADATA_KEY
+      ).to_dict()
+    except KeyError:
+      return {}
+
+  def set_score_sets_metadata(
+      self, score_sets: Mapping[str, Mapping[str, Any]]
+  ) -> None:
+    """Persists `score_sets` metadata into `hoplite_metadata`."""
+    if not score_sets:
+      try:
+        self._db.remove_metadata(score_store.SCORE_SETS_METADATA_KEY)
+      except KeyError:
+        pass
+      return
+    self._db.insert_metadata(
+        score_store.SCORE_SETS_METADATA_KEY,
+        config_dict.ConfigDict({k: dict(v) for k, v in score_sets.items()}),
+    )
+
+  def get_score_chunks(
+      self,
+      score_set: str | None = None,
+      recording_ids: Sequence[int] | None = None,
+  ) -> Sequence[score_store.ScoreChunkRecord]:
+    """Queries `hoplite_score_chunks`, batching `IN (...)` clauses."""
+    if not self.has_score_chunks_table():
+      return []
+    cursor = self._db._get_cursor()
+    records: list[score_store.ScoreChunkRecord] = []
+    if recording_ids is None:
+      if score_set is None:
+        cursor.execute(
+            'SELECT score_set, recording_id, chunk_path, num_windows'
+            f' FROM {score_store.SCORE_CHUNKS_TABLE}'
+        )
+      else:
+        cursor.execute(
+            'SELECT score_set, recording_id, chunk_path, num_windows'
+            f' FROM {score_store.SCORE_CHUNKS_TABLE}'
+            ' WHERE score_set = ?',
+            (score_set,),
+        )
+      for row in cursor.fetchall():
+        records.append(
+            score_store.ScoreChunkRecord(
+                score_set=row[0],
+                recording_id=int(row[1]),
+                chunk_path=row[2],
+                num_windows=int(row[3]),
+            )
+        )
+      return records
+
+    unique_ids = sorted({int(r) for r in recording_ids})
+    for start in range(0, len(unique_ids), _SQLITE_IN_BATCH_SIZE):
+      batch = unique_ids[start : start + _SQLITE_IN_BATCH_SIZE]
+      placeholders = ', '.join(['?'] * len(batch))
+      if score_set is None:
+        cursor.execute(
+            'SELECT score_set, recording_id, chunk_path, num_windows'
+            f' FROM {score_store.SCORE_CHUNKS_TABLE}'
+            f' WHERE recording_id IN ({placeholders})',
+            batch,
+        )
+      else:
+        cursor.execute(
+            'SELECT score_set, recording_id, chunk_path, num_windows'
+            f' FROM {score_store.SCORE_CHUNKS_TABLE}'
+            f' WHERE score_set = ? AND recording_id IN ({placeholders})',
+            [score_set, *batch],
+        )
+      for row in cursor.fetchall():
+        records.append(
+            score_store.ScoreChunkRecord(
+                score_set=row[0],
+                recording_id=int(row[1]),
+                chunk_path=row[2],
+                num_windows=int(row[3]),
+            )
+        )
+    return records
+
+  def get_score_chunks_by_path(
+      self,
+      score_set: str,
+      chunk_path: str,
+  ) -> Sequence[score_store.ScoreChunkRecord]:
+    """Returns all chunk records referencing `(score_set, chunk_path)`."""
+    if not self.has_score_chunks_table():
+      return []
+    cursor = self._db._get_cursor()
+    cursor.execute(
+        'SELECT score_set, recording_id, chunk_path, num_windows'
+        f' FROM {score_store.SCORE_CHUNKS_TABLE}'
+        ' WHERE score_set = ? AND chunk_path = ?',
+        (score_set, chunk_path),
+    )
+    return [
+        score_store.ScoreChunkRecord(
+            score_set=row[0],
+            recording_id=int(row[1]),
+            chunk_path=row[2],
+            num_windows=int(row[3]),
+        )
+        for row in cursor.fetchall()
+    ]
+
+  def upsert_score_chunks(
+      self, records: Sequence[score_store.ScoreChunkRecord]
+  ) -> None:
+    """Inserts or updates `hoplite_score_chunks` rows."""
+    if not records:
+      return
+    self.ensure_score_chunks_table()
+    cursor = self._db._get_cursor()
+    cursor.executemany(
+        f"""
+        INSERT INTO {score_store.SCORE_CHUNKS_TABLE}
+            (score_set, recording_id, chunk_path, num_windows)
+        VALUES (?, ?, ?, ?)
+        ON CONFLICT (score_set, recording_id)
+        DO UPDATE SET
+            chunk_path = excluded.chunk_path,
+            num_windows = excluded.num_windows
+        """,
+        [
+            (r.score_set, int(r.recording_id), r.chunk_path, int(r.num_windows))
+            for r in records
+        ],
+    )
+
+  def delete_score_chunks(
+      self,
+      *,
+      score_set: str | None = None,
+      recording_ids: Sequence[int] | None = None,
+  ) -> Sequence[score_store.ScoreChunkRecord]:
+    """Deletes matching `hoplite_score_chunks` rows and returns them."""
+    if not self.has_score_chunks_table():
+      return []
+    to_delete = list(
+        self.get_score_chunks(score_set=score_set, recording_ids=recording_ids)
+    )
+    if not to_delete:
+      return []
+
+    cursor = self._db._get_cursor()
+    if recording_ids is None:
+      if score_set is None:
+        cursor.execute(f'DELETE FROM {score_store.SCORE_CHUNKS_TABLE}')
+      else:
+        cursor.execute(
+            f'DELETE FROM {score_store.SCORE_CHUNKS_TABLE} WHERE score_set = ?',
+            (score_set,),
+        )
+      return to_delete
+
+    unique_ids = sorted({int(r) for r in recording_ids})
+    for start in range(0, len(unique_ids), _SQLITE_IN_BATCH_SIZE):
+      batch = unique_ids[start : start + _SQLITE_IN_BATCH_SIZE]
+      placeholders = ', '.join(['?'] * len(batch))
+      if score_set is None:
+        cursor.execute(
+            f'DELETE FROM {score_store.SCORE_CHUNKS_TABLE}'
+            f' WHERE recording_id IN ({placeholders})',
+            batch,
+        )
+      else:
+        cursor.execute(
+            f'DELETE FROM {score_store.SCORE_CHUNKS_TABLE}'
+            f' WHERE score_set = ? AND recording_id IN ({placeholders})',
+            [score_set, *batch],
+        )
+    return to_delete
+
+  def get_recording_deployment_map(
+      self,
+      recording_ids: Sequence[int],
+  ) -> dict[int, int | None]:
+    """Maps existing `recording_ids` to their `deployment_id` (or None)."""
+    unique_ids = sorted({int(r) for r in recording_ids})
+    if not unique_ids:
+      return {}
+    cursor = self._db._get_cursor()
+    result: dict[int, int | None] = {}
+    for start in range(0, len(unique_ids), _SQLITE_IN_BATCH_SIZE):
+      batch = unique_ids[start : start + _SQLITE_IN_BATCH_SIZE]
+      placeholders = ', '.join(['?'] * len(batch))
+      cursor.execute(
+          'SELECT id, deployment_id FROM recordings'
+          f' WHERE id IN ({placeholders})',
+          batch,
+      )
+      for row in cursor.fetchall():
+        result[int(row[0])] = int(row[1]) if row[1] is not None else None
+    return result
+
+  def get_all_deployments(
+      self,
+      filter_dict: config_dict.ConfigDict | None = None,
+  ) -> Sequence[datatypes.Deployment]:
+    return self._db.get_all_deployments(filter=filter_dict)
+
+  def get_all_recordings(
+      self,
+      filter_dict: config_dict.ConfigDict | None = None,
+  ) -> Sequence[datatypes.Recording]:
+    return self._db.get_all_recordings(filter=filter_dict)
+
+  def get_valid_columns(self, table: str) -> set[str]:
+    return set(_DEFAULT_TABLE_COLUMNS[table]) | set(
+        self._db.get_extra_table_columns().get(table, {}).keys()
+    )
+
+
 @dataclasses.dataclass
-class SQLiteUSearchDB(interface.HopliteDBInterface):
+class SQLiteUSearchDB(
+    score_store.ScoreStorageMixin, interface.HopliteDBInterface
+):
   """SQLite hoplite database, using optional USearch for vector storage.
 
   USearch provides both indexing for approximate nearest neighbor search and
@@ -129,6 +425,8 @@ class SQLiteUSearchDB(interface.HopliteDBInterface):
   is initialized lazily so databases created without embeddings (or before any
   embeddings are inserted) do not write an empty index file to disk. On
   database commit, any in-memory index modifications are persisted to disk.
+  Dense per-window classifier scores can also be stored alongside embeddings
+  in chunked Parquet files under `<db_path>/scores/`.
 
   Attributes:
     db_path: The path to the database directory.
@@ -148,6 +446,17 @@ class SQLiteUSearchDB(interface.HopliteDBInterface):
   # Dynamic state.
   _cursor: sqlite3.Cursor | None = None
   _readonly: bool = False
+  _score_store: score_store.ScoreStore = dataclasses.field(
+      init=False, repr=False
+  )
+
+  def __post_init__(self) -> None:
+    self._score_store = score_store.ScoreStore(
+        adapter=_SQLiteScoreMetadataAdapter(self),
+        chunk_storage=score_chunk_storage.ParquetFileChunkStorage(
+            self.scores_dir
+        ),
+    )
 
   @property
   def ui(self) -> uindex.Index:
@@ -161,6 +470,10 @@ class SQLiteUSearchDB(interface.HopliteDBInterface):
   @property
   def usearch_path(self) -> epath.Path:
     return self.db_path / UINDEX_FILENAME
+
+  @property
+  def scores_dir(self) -> epath.Path:
+    return self.db_path / score_store.SCORES_DIRNAME
 
   @staticmethod
   def _setup_tables(cursor: sqlite3.Cursor) -> None:
@@ -654,11 +967,21 @@ class SQLiteUSearchDB(interface.HopliteDBInterface):
 
     deployment_id = int(deployment_id)
 
+    cursor = self._get_cursor()
+    cursor.execute(
+        'SELECT id FROM recordings WHERE deployment_id = ?',
+        (deployment_id,),
+    )
+    remove_recording_ids = [row[0] for row in cursor.fetchall()]
+
     remove_window_ids = self.match_window_ids(
         deployments_filter=config_dict.create(eq=dict(id=deployment_id))
     )
     if remove_window_ids:
       self._vector_store.remove(remove_window_ids)
+
+    if remove_recording_ids:
+      self._score_store.on_remove_deployment(remove_recording_ids)
 
     cursor = self._get_cursor()
     cursor.execute(
@@ -752,6 +1075,8 @@ class SQLiteUSearchDB(interface.HopliteDBInterface):
     )
     if remove_window_ids:
       self._vector_store.remove(remove_window_ids)
+
+    self._score_store.on_remove_recording(recording_id)
 
     cursor = self._get_cursor()
     cursor.execute(

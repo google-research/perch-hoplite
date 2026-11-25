@@ -23,6 +23,7 @@ from typing import Any, Literal
 
 from ml_collections import config_dict
 import numpy as np
+import pandas as pd
 from perch_hoplite.db import datatypes
 from perch_hoplite.db import score_functions
 from perch_hoplite.db import search_results
@@ -851,3 +852,164 @@ class HopliteDBInterface(abc.ABC):
           handle_duplicates=handle_duplicates,
       )
     self.commit()
+
+  # ---------------------------------------------------------------------
+  # Optional dense per-window score storage API.
+  # ---------------------------------------------------------------------
+
+  def register_score_set(
+      self,
+      score_set: str,
+      classes: Sequence[str],
+      dtype: type[Any] = np.float16,
+  ) -> None:
+    """Register a named score set with a fixed ordered class vocabulary."""
+    del score_set, classes, dtype
+    raise NotImplementedError(
+        "Score storage is not implemented for this database."
+    )
+
+  def list_score_sets(self) -> Sequence[str]:
+    """List all registered score set names in this database."""
+    raise NotImplementedError(
+        "Score storage is not implemented for this database."
+    )
+
+  def get_score_classes(
+      self,
+      score_set: str | None = None,
+  ) -> tuple[str, ...]:
+    """Get the fixed ordered class vocabulary for a score set."""
+    del score_set
+    raise NotImplementedError(
+        "Score storage is not implemented for this database."
+    )
+
+  def remove_score_set(self, score_set: str) -> None:
+    """Remove a score set and all of its stored score chunks."""
+    del score_set
+    raise NotImplementedError(
+        "Score storage is not implemented for this database."
+    )
+
+  def get_scored_recording_ids(
+      self,
+      score_set: str | None = None,
+      deployment_id: int | None = None,
+  ) -> set[int]:
+    """Get IDs of recordings that already have stored scores."""
+    del score_set, deployment_id
+    raise NotImplementedError(
+        "Score storage is not implemented for this database."
+    )
+
+  def insert_scores(
+      self,
+      recording_ids: Sequence[int] | np.ndarray,
+      start_times: Sequence[float] | np.ndarray,
+      end_times: Sequence[float] | np.ndarray,
+      scores: np.ndarray,
+      *,
+      score_set: str = "default",
+      classes: Sequence[str] | None = None,
+      deployment_id: int | None = None,
+      handle_existing_recordings: Literal[
+          "error", "skip", "overwrite"
+      ] = "error",
+  ) -> None:
+    """Insert a batch of per-window classifier scores."""
+    del recording_ids, start_times, end_times, scores
+    del score_set, classes, deployment_id, handle_existing_recordings
+    raise NotImplementedError(
+        "Score storage is not implemented for this database."
+    )
+
+  def select_scores(
+      self,
+      class_name: str,
+      selection: Literal["top", "random", "binned"] = "top",
+      n: int | None = None,
+      bin_edges: Sequence[float] | None = None,
+      by_deployment: bool = False,
+      by_deployment_fields: Sequence[str] | None = None,
+      date_bins: (
+          Literal["day", "week"] | Sequence[tuple[dt.datetime, str]] | None
+      ) = None,
+      deployments_filter: config_dict.ConfigDict | None = None,
+      recordings_filter: config_dict.ConfigDict | None = None,
+      min_score: float | None = None,
+      max_score: float | None = None,
+      start_date: dt.datetime | None = None,
+      end_date: dt.datetime | None = None,
+      random_seed: float | None = None,
+      score_set: str | None = None,
+  ) -> pd.DataFrame:
+    """Select per-window scores for a single class, optionally stratified."""
+    del class_name, selection, n, bin_edges, by_deployment
+    del by_deployment_fields, date_bins, deployments_filter, recordings_filter
+    del min_score, max_score, start_date, end_date, random_seed, score_set
+    raise NotImplementedError(
+        "Score storage is not implemented for this database."
+    )
+
+  def get_scores(
+      self,
+      deployments_filter: config_dict.ConfigDict | None = None,
+      recordings_filter: config_dict.ConfigDict | None = None,
+      start_date: dt.datetime | None = None,
+      end_date: dt.datetime | None = None,
+      classes: Sequence[str] | None = None,
+      score_set: str | None = None,
+  ) -> datatypes.ScoreBatch:
+    """Get all stored score windows matching the given filters."""
+    del deployments_filter, recordings_filter, start_date, end_date
+    del classes, score_set
+    raise NotImplementedError(
+        "Score storage is not implemented for this database."
+    )
+
+  def get_scores_batch(
+      self,
+      recording_ids: Sequence[int] | np.ndarray,
+      start_times: Sequence[float] | np.ndarray,
+      end_times: Sequence[float] | np.ndarray,
+      *,
+      classes: Sequence[str] | None = None,
+      score_set: str | None = None,
+  ) -> np.ndarray:
+    """Get score vectors for specific (recording_id, start, end) keys."""
+    del recording_ids, start_times, end_times, classes, score_set
+    raise NotImplementedError(
+        "Score storage is not implemented for this database."
+    )
+
+  def sampling_effort(
+      self,
+      by_deployment: bool = False,
+      by_deployment_fields: Sequence[str] | None = None,
+      date_bins: (
+          Literal["day", "week"] | Sequence[tuple[dt.datetime, str]] | None
+      ) = None,
+      deployments_filter: config_dict.ConfigDict | None = None,
+      recordings_filter: config_dict.ConfigDict | None = None,
+      start_date: dt.datetime | None = None,
+      end_date: dt.datetime | None = None,
+      score_set: str | None = None,
+  ) -> pd.DataFrame:
+    """Count scored windows per stratum, including zero-count strata."""
+    del by_deployment, by_deployment_fields, date_bins
+    del deployments_filter, recordings_filter, start_date, end_date, score_set
+    raise NotImplementedError(
+        "Score storage is not implemented for this database."
+    )
+
+  def count_scored_windows(
+      self,
+      deployment_id: int | None = None,
+      score_set: str | None = None,
+  ) -> int:
+    """Count total scored windows in a score set (optionally per deployment)."""
+    del deployment_id, score_set
+    raise NotImplementedError(
+        "Score storage is not implemented for this database."
+    )

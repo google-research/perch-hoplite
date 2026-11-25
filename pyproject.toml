@@ -31,6 +31,7 @@ dependencies = [
     "notebook>=7.4,<8.0",
     "numpy>=2.0,<3.0",
     "pandas[gcp]>=2.1.1,<3.0.0",
+    "pyarrow>=17.0",
     "scipy>=1.8.0,<2.0",
     "usearch>=2.17,<3.0",
     "s2geometry>=0.14.0",

@@ -212,6 +212,7 @@ class CLIPModel(zoo_interface.EmbeddingModel):
 
     with torch.no_grad():
       image_embeds = self.model.get_image_features(**inputs)
+      image_embeds = torch.nn.functional.normalize(image_embeds, dim=-1)
       image_embeds = image_embeds.to("cpu").numpy()
 
     # Shape: [Batch, Time, Channels, Features]

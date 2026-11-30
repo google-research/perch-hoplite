@@ -343,6 +343,7 @@ def get_preset_model_config(preset_name: str | ModelConfigName) -> PresetInfo:
     model_config.window_size_s = 5.0
     model_config.hop_size_s = 5.0
     model_config.device = 'gpu'
+    model_config.embedding_pooling = 'mean'
     model_config.model_path = 'EarthSpeciesProject/sed-birdcode'
   elif preset_name == ModelConfigName.CLAP:
     model_key = 'clap'

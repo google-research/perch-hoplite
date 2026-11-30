@@ -190,9 +190,8 @@ class ZooTest(parameterized.TestCase):
     mock_tensor.to.return_value = mock_tensor
 
     # Mock model output: get_image_features
-    mock_image_embeds = mock.Mock()
-    mock_model.get_image_features.return_value = mock_image_embeds
-    mock_image_embeds.to.return_value.numpy.return_value = np.zeros([2, 512])
+    torch = importlib.import_module('torch')
+    mock_model.get_image_features.return_value = torch.full((2, 512), 3.0)
 
     config = config_dict.ConfigDict({
         'sample_rate': 32000,
@@ -206,6 +205,9 @@ class ZooTest(parameterized.TestCase):
     self.assertEqual(outputs.embeddings.shape[1], 1)
     self.assertEqual(outputs.embeddings.shape[2], 1)
     self.assertEqual(outputs.embeddings.shape[3], 512)
+    np.testing.assert_allclose(
+        np.linalg.norm(outputs.embeddings, axis=-1), 1.0, atol=1e-5
+    )
 
   @mock.patch('huggingface_hub.hf_hub_download')
   def test_hf_hub_resolve_and_stage(self, mock_download):
@@ -329,6 +331,30 @@ class ZooTest(parameterized.TestCase):
         logits_model.class_list['birdcode'].namespace, 'gbif_backbone'
     )
     self.assertEqual(logits_model.class_list['birdcode'].classes, tuple(labels))
+
+    config_l2_pool = config_dict.ConfigDict({
+        'sample_rate': 32000,
+        'model_path': temp_dir.full_path,
+        'window_size_s': 5.0,
+        'hop_size_s': 5.0,
+        'embedding_pooling': 'l2_freq_max_time_mean',
+    })
+    l2_pool_model = model_configs.get_model_class('birdcode').from_config(
+        config_l2_pool
+    )
+    l2_pool_outputs = l2_pool_model.batch_embed(fake_batch)
+    self.assertSequenceEqual(
+        l2_pool_outputs.embeddings.shape, [2, 1, 1, embed_dim]
+    )
+
+    with self.assertRaises(ValueError):
+      model_configs.get_model_class('birdcode').from_config(
+          config_dict.ConfigDict({
+              'sample_rate': 32000,
+              'model_path': temp_dir.full_path,
+              'embedding_pooling': 'invalid',
+          })
+      )
 
 
 if __name__ == '__main__':

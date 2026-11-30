@@ -49,6 +49,7 @@ _COSINE_MARGIN = 1.01
 _CLASS_CHUNK_SIZE = 512
 _CONVNEXT_BASE_DEPTHS = (3, 3, 27, 3)
 _CONVNEXT_BASE_HIDDEN_SIZES = (128, 256, 512, 1024)
+_EMBEDDING_POOLING_MODES = frozenset({'mean', 'l2_freq_max_time_mean'})
 
 
 class _MelSpectrogram(torch.nn.Module):
@@ -296,6 +297,8 @@ class BirdCODEModel(zoo_interface.EmbeddingModel):
     hop_size_s: Hop size in seconds for framing audio.
     device: Device to run inference on ('cpu', 'gpu', 'cuda', or 'cuda:<idx>').
     compute_logits: Whether to also load and run the prototype classifier head.
+    embedding_pooling: How to pool the spatial ConvNeXt feature map into a
+      window embedding ('mean' or 'l2_freq_max_time_mean').
     class_list: Loaded class list dictionary when `compute_logits` is True.
   """
 
@@ -304,6 +307,7 @@ class BirdCODEModel(zoo_interface.EmbeddingModel):
   hop_size_s: float = WINDOW_SECONDS
   device: str = 'cpu'
   compute_logits: bool = False
+  embedding_pooling: str = 'mean'
   class_list: dict[str, namespace.ClassList] = dataclasses.field(
       default_factory=dict, init=False
   )
@@ -323,9 +327,15 @@ class BirdCODEModel(zoo_interface.EmbeddingModel):
         hop_size_s=config.get('hop_size_s', WINDOW_SECONDS),
         device=config.get('device', 'cpu'),
         compute_logits=config.get('compute_logits', False),
+        embedding_pooling=config.get('embedding_pooling', 'mean'),
     )
 
   def __post_init__(self) -> None:
+    if self.embedding_pooling not in _EMBEDDING_POOLING_MODES:
+      raise ValueError(
+          f'Unsupported embedding_pooling={self.embedding_pooling!r}; expected'
+          f' one of {sorted(_EMBEDDING_POOLING_MODES)}.'
+      )
     self.device = hf_models.resolve_torch_device(self.device)
     config_path = hf_hub.resolve_file(self.model_path, 'config.json')
     with open(config_path, 'r', encoding='utf-8') as f:
@@ -393,7 +403,17 @@ class BirdCODEModel(zoo_interface.EmbeddingModel):
     with torch.no_grad():
       mel = self._mel_transform(waveforms)
       hidden = self._backbone(pixel_values=mel).last_hidden_state
-      window_embeds_t = hidden.mean(dim=(-2, -1))
+      match self.embedding_pooling:
+        case 'mean':
+          window_embeds_t = hidden.mean(dim=(-2, -1))
+        case 'l2_freq_max_time_mean':
+          hidden_norm = torch.nn.functional.normalize(hidden, dim=1)
+          window_embeds_t = hidden_norm.amax(dim=-2).mean(dim=-1)
+        case _:
+          raise ValueError(
+              f'Unsupported embedding_pooling={self.embedding_pooling!r};'
+              f' expected one of {sorted(_EMBEDDING_POOLING_MODES)}.'
+          )
       window_logits_t = self._head(hidden) if self._head is not None else None
 
     embeddings = (

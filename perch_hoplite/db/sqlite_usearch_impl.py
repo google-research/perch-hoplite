@@ -337,21 +337,21 @@ class SQLiteUSearchDB(interface.HopliteDBInterface):
       )
 
     db.create_function(
-        name='APPROX_FLOAT_LIST',
-        narg=2,
-        func=approx_float_list,
+        'APPROX_FLOAT_LIST',
+        2,
+        approx_float_list,
         deterministic=True,
     )
     db.create_function(
-        name='GET_OFFSET_START',
-        narg=1,
-        func=get_offset_start,
+        'GET_OFFSET_START',
+        1,
+        get_offset_start,
         deterministic=True,
     )
     db.create_function(
-        name='GET_OFFSET_END',
-        narg=1,
-        func=get_offset_end,
+        'GET_OFFSET_END',
+        1,
+        get_offset_end,
         deterministic=True,
     )
     db.set_trace_callback(

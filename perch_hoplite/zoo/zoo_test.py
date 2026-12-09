@@ -153,10 +153,10 @@ class ZooTest(parameterized.TestCase):
     mock_tensor = mock.Mock()
     mock_processor.return_value = {'input_features': mock_tensor}
     mock_tensor.to.return_value = mock_tensor
-    # Mock model output: get_audio_features
-    mock_audio_embeds = mock.Mock()
-    mock_model.get_audio_features.return_value = mock_audio_embeds
-    mock_audio_embeds.to.return_value.numpy.return_value = np.zeros([2, 512])
+    # Mock model output: get_audio_features / get_text_features
+    torch = importlib.import_module('torch')
+    mock_model.get_audio_features.return_value = torch.full((2, 512), 3.0)
+    mock_model.get_text_features.return_value = torch.full((2, 512), 3.0)
 
     config = config_dict.ConfigDict({
         'sample_rate': 48000,
@@ -170,6 +170,15 @@ class ZooTest(parameterized.TestCase):
     self.assertEqual(outputs.embeddings.shape[1], 1)
     self.assertEqual(outputs.embeddings.shape[2], 1)
     self.assertEqual(outputs.embeddings.shape[3], 512)
+    np.testing.assert_allclose(
+        np.linalg.norm(outputs.embeddings, axis=-1), 1.0, atol=1e-5
+    )
+
+    text_embeds = model.embed_text(['prompt 1', 'prompt 2'])
+    self.assertEqual(text_embeds.shape, (2, 512))
+    np.testing.assert_allclose(
+        np.linalg.norm(text_embeds, axis=-1), 1.0, atol=1e-5
+    )
 
   @absltest.skipIf(not _HAS_TORCH, 'torch and transformers not installed')
   @mock.patch('transformers.CLIPProcessor.from_pretrained')
@@ -189,9 +198,10 @@ class ZooTest(parameterized.TestCase):
     mock_processor.return_value = {'pixel_values': mock_tensor}
     mock_tensor.to.return_value = mock_tensor
 
-    # Mock model output: get_image_features
+    # Mock model output: get_image_features / get_text_features
     torch = importlib.import_module('torch')
     mock_model.get_image_features.return_value = torch.full((2, 512), 3.0)
+    mock_model.get_text_features.return_value = torch.full((2, 512), 3.0)
 
     config = config_dict.ConfigDict({
         'sample_rate': 32000,
@@ -207,6 +217,12 @@ class ZooTest(parameterized.TestCase):
     self.assertEqual(outputs.embeddings.shape[3], 512)
     np.testing.assert_allclose(
         np.linalg.norm(outputs.embeddings, axis=-1), 1.0, atol=1e-5
+    )
+
+    text_embeds = model.embed_text(['prompt 1', 'prompt 2'])
+    self.assertEqual(text_embeds.shape, (2, 512))
+    np.testing.assert_allclose(
+        np.linalg.norm(text_embeds, axis=-1), 1.0, atol=1e-5
     )
 
   @mock.patch('huggingface_hub.hf_hub_download')

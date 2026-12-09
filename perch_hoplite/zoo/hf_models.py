@@ -15,6 +15,7 @@
 
 """Hugging Face model wrappers for Perch Hoplite."""
 
+from collections.abc import Sequence
 import dataclasses
 import threading
 from typing import Any
@@ -106,12 +107,27 @@ class CLAPModel(zoo_interface.EmbeddingModel):
 
     with torch.no_grad():
       audio_embeds = self.model.get_audio_features(**inputs)
+      audio_embeds = torch.nn.functional.normalize(audio_embeds, dim=-1)
       audio_embeds = audio_embeds.to("cpu").numpy()
 
     # Shape: [Batch, Time, Channels, Features]
     # CLAP outputs one embedding per audio clip, so Time=1, Channels=1.
     embeddings = audio_embeds[:, np.newaxis, np.newaxis, :]
     return zoo_interface.InferenceOutputs(embeddings=embeddings, batched=True)
+
+  def embed_text(self, text_batch: Sequence[str]) -> np.ndarray:
+    """Embeds a batch of text prompts into L2-normalized vectors."""
+    inputs = self.processor(
+        text=list(text_batch),
+        return_tensors="pt",
+        padding=True,
+    )
+    inputs = {k: v.to(self.device) for k, v in inputs.items()}
+
+    with torch.no_grad():
+      text_embeds = self.model.get_text_features(**inputs)
+      text_embeds = torch.nn.functional.normalize(text_embeds, dim=-1)
+      return text_embeds.to("cpu").numpy()
 
 
 @dataclasses.dataclass
@@ -218,3 +234,17 @@ class CLIPModel(zoo_interface.EmbeddingModel):
     # Shape: [Batch, Time, Channels, Features]
     embeddings = image_embeds[:, np.newaxis, np.newaxis, :]
     return zoo_interface.InferenceOutputs(embeddings=embeddings, batched=True)
+
+  def embed_text(self, text_batch: Sequence[str]) -> np.ndarray:
+    """Embeds a batch of text prompts into L2-normalized vectors."""
+    inputs = self.processor(
+        text=list(text_batch),
+        return_tensors="pt",
+        padding=True,
+    )
+    inputs = {k: v.to(self.device) for k, v in inputs.items()}
+
+    with torch.no_grad():
+      text_embeds = self.model.get_text_features(**inputs)
+      text_embeds = torch.nn.functional.normalize(text_embeds, dim=-1)
+      return text_embeds.to("cpu").numpy()

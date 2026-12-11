@@ -4,9 +4,16 @@ on:
   release:
     types: [created]
 
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   pypi-publish:
-    name: Publish Hoplite release to PyPI
+    name: Publish Hoplite release to PyPI via OSS Exit Gate
     runs-on: ubuntu-latest
     environment:
       name: pypi
@@ -25,10 +32,65 @@ jobs:
       - name: Install dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install libsndfile1 ffmpeg
-          pip install build
+          sudo apt-get install -y libsndfile1 ffmpeg
+          python -m pip install --upgrade pip build twine==6.1.0 keyrings.google-artifactregistry-auth
       - name: Build package
         run: |
           python -m build
-      - name: Publish package distributions to PyPI
-        uses: pypa/gh-action-pypi-publish@dc37677b2e1c63e2034f94d8a5b11f265b73ba33 # v1.14.2
+      - name: Authenticate to Google Cloud
+        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
+        with:
+          workload_identity_provider: 'projects/305452601764/locations/global/workloadIdentityPools/builders/providers/github'
+      - name: Set up Cloud SDK
+        uses: google-github-actions/setup-gcloud@aa5489c8933f4cc7a4f7d45035b3b1440c9c10db # v3.0.1
+      - name: Clean up stale releases from staging repo
+        run: |
+          set -euo pipefail
+          packages=$(gcloud artifacts packages list \
+            --project="oss-exit-gate-prod" \
+            --location="us" \
+            --repository="perch-hoplite--pypi" \
+            --format="value(name)")
+          if [ -n "${packages}" ]; then
+            while IFS= read -r pkg; do
+              [ -n "${pkg}" ] || continue
+              echo "Deleting stale staged package: $(basename "${pkg}")..."
+              gcloud artifacts packages delete "${pkg}" \
+                --project="oss-exit-gate-prod" \
+                --location="us" \
+                --repository="perch-hoplite--pypi" \
+                --quiet
+            done <<< "${packages}"
+          fi
+      - name: Upload distributions to OSS Exit Gate Artifact Registry
+        run: |
+          set -euo pipefail
+          python -m twine upload \
+            --repository-url https://us-python.pkg.dev/oss-exit-gate-prod/perch-hoplite--pypi/ \
+            --non-interactive \
+            --skip-existing \
+            dist/*
+      - name: Trigger OSS Exit Gate release via GCS manifest
+        env:
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+        run: |
+          set -euo pipefail
+          VERSION="$(python -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')"
+          cat <<EOF > manifest.json
+          {
+            "publish_all": false,
+            "publishing_groups": [
+              {
+                "packages": [
+                  {
+                    "name": "perch-hoplite",
+                    "version": "${VERSION}"
+                  }
+                ]
+              }
+            ]
+          }
+          EOF
+          gcloud storage cp manifest.json \
+            "gs://oss-exit-gate-prod-projects-bucket/perch-hoplite/pypi/manifests/manifest-${RUN_ID}-${RUN_ATTEMPT}.json"

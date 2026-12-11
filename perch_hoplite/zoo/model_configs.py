@@ -32,6 +32,7 @@ class ModelConfigName(enum.Enum):
   BIRDNET_V2_2 = 'birdnet_V2.2'
   BIRDNET_V2_3 = 'birdnet_V2.3'
   BIRDNET_V2_4 = 'birdnet_V2.4'
+  BIRDNET_V3_0 = 'birdnet_V3.0'
   PERCH_V2 = 'perch_v2'
   PERCH_V2_GPU = 'perch_v2_gpu'
   PERCH_V2_CPU = 'perch_v2_cpu'
@@ -132,6 +133,9 @@ def get_model_class(model_key: str) -> type[zoo_interface.EmbeddingModel]:
   elif model_key == 'perch_v2_onnx':
     module = importlib.import_module('perch_hoplite.zoo.models_onnx')
     return _get_obj(module, 'PerchV2OnnxModel')
+  elif model_key == 'birdnet_v3_onnx':
+    module = importlib.import_module('perch_hoplite.zoo.models_onnx')
+    return _get_obj(module, 'BirdNetV3OnnxModel')
   elif model_key == 'birdcode':
     module = importlib.import_module('perch_hoplite.zoo.birdcode')
     return _get_obj(module, 'BirdCODEModel')
@@ -243,6 +247,19 @@ def get_preset_model_config(preset_name: str | ModelConfigName) -> PresetInfo:
     model_config.tfhub_version = 1
     model_config.tfhub_path = kaggle_hub.SURFPERCH_SLUG
     model_config.model_path = ''
+  elif preset_name == ModelConfigName.BIRDNET_V3_0:
+    model_key = 'birdnet_v3_onnx'
+    embedding_dim = 1280
+    model_config.sample_rate = 32000
+    model_config.window_size_s = 3.0
+    model_config.hop_size_s = 3.0
+    model_config.target_peak = None
+    model_config.input_name = 'input'
+    model_config.output_map = {
+        'embedding': 'embeddings',
+        'logits': 'predictions',
+    }
+    model_config.model_path = 'zenodo:24362980'
   elif preset_name.value.startswith('birdnet'):
     model_key = 'birdnet'
     birdnet_version = preset_name.value.split('_')[-1]

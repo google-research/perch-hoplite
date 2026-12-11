@@ -15,15 +15,21 @@
 
 """Tests for mass-embedding functionality."""
 
+import hashlib
 import importlib
 import importlib.util
+import io
 import json
+import os
+import stat
 from unittest import mock
+import urllib.error
 
 from ml_collections import config_dict
 import numpy as np
 from perch_hoplite.zoo import hf_hub
 from perch_hoplite.zoo import model_configs
+from perch_hoplite.zoo import zenodo_hub
 from perch_hoplite.zoo import zoo_interface
 
 from absl.testing import absltest
@@ -252,6 +258,193 @@ class ZooTest(parameterized.TestCase):
         repo_id='org/repo', filename='config.json'
     )
 
+  def test_zenodo_hub_parse_record_id(self):
+    self.assertEqual(zenodo_hub.parse_record_id('zenodo:24362980'), '24362980')
+    self.assertEqual(
+        zenodo_hub.parse_record_id('https://zenodo.org/records/24362980'),
+        '24362980',
+    )
+    self.assertEqual(
+        zenodo_hub.parse_record_id('https://zenodo.org/records/24362980/'),
+        '24362980',
+    )
+    self.assertIsNone(zenodo_hub.parse_record_id('/tmp/local_models'))
+    with self.assertRaises(ValueError):
+      zenodo_hub.parse_record_id('zenodo:not_numeric')
+
+  def test_zenodo_hub_default_cache_dir_uses_mkdtemp(self):
+    env_without_override = {
+        k: v for k, v in os.environ.items() if k != 'PERCH_ZENODO_CACHE_DIR'
+    }
+    self.enter_context(
+        mock.patch.dict(os.environ, env_without_override, clear=True)
+    )
+    cache_dir = zenodo_hub.get_cache_dir()
+    self.assertTrue(cache_dir.is_dir())
+    self.assertEqual(stat.S_IMODE(os.stat(cache_dir.as_posix()).st_mode), 0o700)
+    self.assertEqual(zenodo_hub.get_cache_dir(), cache_dir)
+    self.assertEqual(
+        zenodo_hub.get_cache_dir('24362980'), cache_dir / '24362980'
+    )
+
+  def test_zenodo_hub_pinned_birdnet_v3_digests(self):
+    for filename in (
+        'BirdNET+_V3.0_Global_12K_FP16.onnx',
+        'BirdNET+_V3.0_Global_12K_Labels.csv',
+    ):
+      digest = zenodo_hub.KNOWN_SHA256.get(
+          (zenodo_hub.BIRDNET_V3_RECORD_ID, filename)
+      )
+      self.assertIsNotNone(digest)
+      self.assertRegex(digest, r'^[0-9a-f]{64}$')
+
+  def test_zenodo_hub_download_and_resolve(self):
+    cache_dir = self.create_tempdir().full_path
+    local_dir = self.create_tempdir()
+    local_file = local_dir.create_file(
+        'weights.onnx', content='local'
+    ).full_path
+    payload = b'downloaded-onnx-bytes'
+    payload_sha256 = hashlib.sha256(payload).hexdigest()
+    recorded_calls: list[tuple[str, float]] = []
+
+    def fake_urlopen(url: str, timeout: float):
+      recorded_calls.append((url, timeout))
+      return io.BytesIO(payload)
+
+    self.enter_context(
+        mock.patch.dict(os.environ, {'PERCH_ZENODO_CACHE_DIR': cache_dir})
+    )
+    self.enter_context(
+        mock.patch.dict(
+            zenodo_hub.KNOWN_SHA256,
+            {
+                (
+                    '24362980',
+                    'BirdNET+_V3.0_Global_12K_FP16.onnx',
+                ): payload_sha256
+            },
+        )
+    )
+    mock_urlopen = self.enter_context(
+        mock.patch.object(
+            zenodo_hub.urllib.request,
+            'urlopen',
+            side_effect=fake_urlopen,
+            autospec=True,
+        )
+    )
+
+    # Local absolute and relative directories resolve without network download.
+    self.assertEqual(
+        zenodo_hub.resolve_file(local_dir.full_path, 'weights.onnx'),
+        local_file,
+    )
+    rel_dir = os.path.relpath(local_dir.full_path)
+    self.assertEqual(
+        os.path.abspath(zenodo_hub.resolve_file(rel_dir, 'weights.onnx')),
+        os.path.abspath(local_file),
+    )
+    mock_urlopen.assert_not_called()
+
+    # Zenodo specifier streams into cache dir with timeout and SHA-256 check.
+    first_path = zenodo_hub.resolve_file(
+        'zenodo:24362980', 'BirdNET+_V3.0_Global_12K_FP16.onnx'
+    )
+    self.assertTrue(os.path.isfile(first_path))
+    self.assertEqual(
+        first_path,
+        os.path.join(
+            cache_dir, '24362980', 'BirdNET+_V3.0_Global_12K_FP16.onnx'
+        ),
+    )
+    expected_url = (
+        'https://zenodo.org/records/24362980/files/'
+        'BirdNET%2B_V3.0_Global_12K_FP16.onnx?download=1'
+    )
+    self.assertEqual(
+        recorded_calls, [(expected_url, zenodo_hub.DEFAULT_TIMEOUT_S)]
+    )
+
+    # Subsequent calls (including empty path with default_record_id) hit cache.
+    second_path = zenodo_hub.resolve_file(
+        '', 'BirdNET+_V3.0_Global_12K_FP16.onnx', default_record_id='24362980'
+    )
+    self.assertEqual(second_path, first_path)
+    self.assertEqual(mock_urlopen.call_count, 1)
+
+    with self.assertRaises(ValueError):
+      zenodo_hub.resolve_file('', 'missing.onnx')
+
+  def test_zenodo_hub_sha256_mismatch_rejects_download_and_cached_file(self):
+    cache_dir = self.create_tempdir().full_path
+    self.enter_context(
+        mock.patch.object(
+            zenodo_hub.urllib.request,
+            'urlopen',
+            side_effect=lambda url, timeout: io.BytesIO(b'tampered-bytes'),
+            autospec=True,
+        )
+    )
+
+    # Pinned digest for BirdNET+ V3.0 rejects mismatched download and cleans up.
+    with self.assertRaisesRegex(ValueError, 'SHA-256 checksum mismatch'):
+      zenodo_hub.download(
+          zenodo_hub.BIRDNET_V3_RECORD_ID,
+          'BirdNET+_V3.0_Global_12K_FP16.onnx',
+          local_dir=cache_dir,
+      )
+    self.assertEqual(os.listdir(cache_dir), [])
+
+    # Corrupted pre-existing cached file is also rejected.
+    corrupted_path = os.path.join(
+        cache_dir, 'BirdNET+_V3.0_Global_12K_FP16.onnx'
+    )
+    with open(corrupted_path, 'wb') as f:
+      f.write(b'corrupted')
+    with self.assertRaisesRegex(ValueError, 'SHA-256 checksum mismatch'):
+      zenodo_hub.download(
+          zenodo_hub.BIRDNET_V3_RECORD_ID,
+          'BirdNET+_V3.0_Global_12K_FP16.onnx',
+          local_dir=cache_dir,
+      )
+
+  def test_zenodo_hub_download_cleans_up_partial_file_on_error(self):
+    cache_dir = self.create_tempdir().full_path
+
+    class _FailingStream:
+
+      def __enter__(self):
+        return self
+
+      def __exit__(self, *args):
+        return False
+
+      def read(self, size: int = -1) -> bytes:
+        del size
+        raise RuntimeError('network error')
+
+    mock_urlopen = self.enter_context(
+        mock.patch.object(
+            zenodo_hub.urllib.request,
+            'urlopen',
+            side_effect=lambda url, timeout: _FailingStream(),
+            autospec=True,
+        )
+    )
+    with self.assertRaisesRegex(RuntimeError, 'network error'):
+      zenodo_hub.download('24362980', 'model.onnx', local_dir=cache_dir)
+    self.assertEqual(os.listdir(cache_dir), [])
+
+    def fail_404(url: str, timeout: float):
+      del timeout
+      raise urllib.error.HTTPError(url, 404, 'Not Found', {}, None)
+
+    mock_urlopen.side_effect = fail_404
+    with self.assertRaises(FileNotFoundError):
+      zenodo_hub.download('24362980', 'missing.onnx', local_dir=cache_dir)
+    self.assertEqual(os.listdir(cache_dir), [])
+
   def test_birdcode_preset_config(self):
     preset_info = model_configs.get_preset_model_config(
         model_configs.ModelConfigName.BIRDCODE
@@ -262,6 +455,29 @@ class ZooTest(parameterized.TestCase):
     self.assertEqual(preset_info.model_config.sample_rate, 32000)
     self.assertEqual(preset_info.model_config.window_size_s, 5.0)
     self.assertEqual(preset_info.model_config.hop_size_s, 5.0)
+
+  def test_birdnet_v3_preset_config(self):
+    preset_info = model_configs.get_preset_model_config(
+        model_configs.ModelConfigName.BIRDNET_V3_0
+    )
+    self.assertEqual(preset_info.preset_name, 'birdnet_V3.0')
+    self.assertEqual(preset_info.model_key, 'birdnet_v3_onnx')
+    self.assertEqual(preset_info.embedding_dim, 1280)
+    self.assertEqual(preset_info.model_config.sample_rate, 32000)
+    self.assertEqual(preset_info.model_config.window_size_s, 3.0)
+    self.assertEqual(preset_info.model_config.hop_size_s, 3.0)
+    self.assertIsNone(preset_info.model_config.target_peak)
+    self.assertEqual(preset_info.model_config.input_name, 'input')
+    self.assertDictEqual(
+        dict(preset_info.model_config.output_map),
+        {'embedding': 'embeddings', 'logits': 'predictions'},
+    )
+
+    v2_preset_info = model_configs.get_preset_model_config(
+        model_configs.ModelConfigName.BIRDNET_V2_4
+    )
+    self.assertEqual(v2_preset_info.model_key, 'birdnet')
+    self.assertEqual(v2_preset_info.model_config.sample_rate, 48000)
 
   @absltest.skipIf(not _HAS_TORCH, 'torch and transformers not installed')
   def test_birdcode_model(self):

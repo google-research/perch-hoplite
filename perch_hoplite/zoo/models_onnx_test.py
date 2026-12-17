@@ -17,12 +17,15 @@
 
 from __future__ import annotations
 
+from concurrent import futures
 import dataclasses
 import hashlib
 import importlib
 import importlib.util
 import io
 import os
+import threading
+import time
 from typing import Any
 from unittest import mock
 
@@ -530,6 +533,149 @@ class ModelsOnnxTest(parameterized.TestCase):
         [[0.0, 0.25, -0.25], [0.0, -0.25, 0.25]],
         atol=1e-5,
     )
+
+  def test_concurrent_embed_serializes_session_run_and_isolates_outputs(self):
+    num_workers = 8
+    probe_lock = threading.Lock()
+    active_calls = 0
+    max_active_calls = 0
+    shared_emb_buf = np.zeros((2, 4), dtype=np.float32)
+    shared_scores_buf = np.zeros((2, 3), dtype=np.float32)
+
+    class _NonReentrantReusingSession:
+
+      def get_outputs(self) -> list[_FakeNodeArg]:
+        return [
+            _FakeNodeArg('predictions', ['batch_size', 3]),
+            _FakeNodeArg('embeddings', ['batch_size', 4]),
+        ]
+
+      def run(
+          self, output_names: list[str], input_feed: dict[str, np.ndarray]
+      ) -> list[np.ndarray]:
+        nonlocal active_calls, max_active_calls
+        with probe_lock:
+          active_calls += 1
+          max_active_calls = max(max_active_calls, active_calls)
+        try:
+          x = input_feed['input']
+          batch = x.shape[0]
+          mean_val = x.mean(axis=-1, keepdims=True).astype(np.float32)
+          # Sleep briefly to expose any overlap across threads.
+          time.sleep(0.01)
+          # Mutate shared buffers in place to catch missing copies under lock.
+          shared_emb_buf[:batch, :] = mean_val
+          shared_scores_buf[:batch, :] = np.clip(
+              0.5 + 0.05 * mean_val, 0.1, 0.9
+          )
+          outputs = {
+              'embeddings': shared_emb_buf[:batch],
+              'predictions': shared_scores_buf[:batch],
+          }
+          return [outputs[name] for name in output_names]
+        finally:
+          with probe_lock:
+            active_calls -= 1
+
+    model = models_onnx.BirdNetV3OnnxModel(
+        sample_rate=32000,
+        inference_batch_size=2,
+        session=_NonReentrantReusingSession(),
+    )
+    barrier = threading.Barrier(num_workers)
+
+    def run_worker(worker_id: int) -> tuple[int, np.ndarray]:
+      # 9s = 3 frames -> tests chunked [2, 1] execution under contention.
+      val = float(worker_id + 1)
+      audio = np.full(9 * 32000, val, dtype=np.float32)
+      barrier.wait(timeout=10.0)
+      out = model.embed(audio)
+      self.assertIsNotNone(out.embeddings)
+      assert out.embeddings is not None
+      return worker_id, out.embeddings
+
+    with futures.ThreadPoolExecutor(max_workers=num_workers) as executor:
+      results = list(executor.map(run_worker, range(num_workers)))
+
+    self.assertEqual(max_active_calls, 1)
+    for worker_id, embs in results:
+      self.assertSequenceEqual(embs.shape, (3, 1, 4))
+      np.testing.assert_allclose(embs, float(worker_id + 1), atol=1e-6)
+
+  def test_session_run_exception_releases_lock(self):
+    should_fail = True
+    fake_session = _FakeOnnxSession(num_classes=3, embed_dim=4)
+    original_run = fake_session.run
+
+    def flaky_run(
+        output_names: list[str], input_feed: dict[str, np.ndarray]
+    ) -> list[np.ndarray]:
+      nonlocal should_fail
+      if should_fail:
+        should_fail = False
+        raise RuntimeError('transient inference failure')
+      return original_run(output_names, input_feed)
+
+    fake_session.run = flaky_run
+    model = models_onnx.BirdNetV3OnnxModel(
+        sample_rate=32000, session=fake_session
+    )
+    audio = np.full(3 * 32000, 0.25, dtype=np.float32)
+    with self.assertRaisesRegex(RuntimeError, 'transient inference failure'):
+      model.embed(audio)
+
+    outputs = model.embed(audio)
+    self.assertIsNotNone(outputs.embeddings)
+    assert outputs.embeddings is not None
+    np.testing.assert_allclose(outputs.embeddings, 0.25, atol=1e-6)
+
+  @absltest.skipIf(
+      not (_HAS_ONNXRUNTIME and _HAS_ONNX),
+      'onnxruntime and onnx not installed',
+  )
+  def test_birdnet_v3_concurrent_embed_real_onnxruntime(self):
+    temp_dir = self.create_tempdir()
+    onnx_path = os.path.join(
+        temp_dir.full_path, models_onnx.BIRDNET_V3_DEFAULT_MODEL_FILENAME
+    )
+    _write_tiny_birdnet_v3_onnx(onnx_path)
+    temp_dir.create_file(
+        models_onnx.BIRDNET_V3_DEFAULT_LABELS_FILENAME,
+        content=_SAMPLE_LABELS_CSV,
+    )
+    preset = model_configs.get_preset_model_config(
+        model_configs.ModelConfigName.BIRDNET_V3_0
+    )
+    cfg = preset.model_config.copy_and_resolve_references()
+    cfg.model_path = temp_dir.full_path
+    model = preset.get_model_class().from_config(cfg)
+
+    num_workers = 8
+    barrier = threading.Barrier(num_workers)
+
+    def run_worker(worker_id: int) -> tuple[float, np.ndarray, np.ndarray]:
+      val = (worker_id + 1) * 0.125
+      audio = np.full(6 * 32000, val, dtype=np.float32)
+      barrier.wait(timeout=10.0)
+      out = model.embed(audio)
+      self.assertIsNotNone(out.embeddings)
+      self.assertIsNotNone(out.logits)
+      assert out.embeddings is not None
+      assert out.logits is not None
+      return val, out.embeddings, out.logits['birdnet_v3_0']
+
+    with futures.ThreadPoolExecutor(max_workers=num_workers) as executor:
+      results = list(executor.map(run_worker, range(num_workers)))
+
+    for val, embs, logits in results:
+      np.testing.assert_allclose(
+          embs[:, 0],
+          np.tile([val, 2 * val, -val, 0.5 * val], (2, 1)),
+          atol=1e-5,
+      )
+      np.testing.assert_allclose(
+          logits, np.tile([0.0, val, -val], (2, 1)), atol=1e-5
+      )
 
 
 if __name__ == '__main__':

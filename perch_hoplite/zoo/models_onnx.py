@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import csv
 import dataclasses
+import threading
 from typing import Any
 
 from absl import logging
@@ -39,6 +40,8 @@ BIRDNET_V3_TAXONOMY_NAMESPACE = 'birdnet_v3_0'
 BIRDNET_V3_DEFAULT_MODEL_FILENAME = 'BirdNET+_V3.0_Global_12K_FP16.onnx'
 BIRDNET_V3_DEFAULT_LABELS_FILENAME = 'BirdNET+_V3.0_Global_12K_Labels.csv'
 _LOGIT_EPS = 1e-7
+
+ONNX_LOAD_LOCK = threading.Lock()
 
 
 def _require_onnxruntime():
@@ -129,24 +132,28 @@ class TaxonomyModelOnnx(zoo_interface.EmbeddingModel):
           'inference_batch_size must be positive, got'
           f' {self.inference_batch_size}.'
       )
+    self._run_lock = threading.Lock()
     if self.session is not None:
       self._session = self.session
     else:
       if not self.model_path:
         raise ValueError('TaxonomyModelOnnx requires a local model_path.')
       ort = _require_onnxruntime()
-      available = ort.get_available_providers()
-      if 'CUDAExecutionProvider' in available:
-        providers = ['CUDAExecutionProvider', 'CPUExecutionProvider']
-        logging.info('PerchONNX: CUDA provider detected -- using GPU')
-      else:
-        providers = ['CPUExecutionProvider']
-        logging.info('PerchONNX: No GPU found -- using CPU')
-      opts = ort.SessionOptions()
-      opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
-      self._session = ort.InferenceSession(
-          self.model_path, sess_options=opts, providers=providers
-      )
+      with ONNX_LOAD_LOCK:
+        available = ort.get_available_providers()
+        if 'CUDAExecutionProvider' in available:
+          providers = ['CUDAExecutionProvider', 'CPUExecutionProvider']
+          logging.info('PerchONNX: CUDA provider detected -- using GPU')
+        else:
+          providers = ['CPUExecutionProvider']
+          logging.info('PerchONNX: No GPU found -- using CPU')
+        opts = ort.SessionOptions()
+        opts.graph_optimization_level = (
+            ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+        )
+        self._session = ort.InferenceSession(
+            self.model_path, sess_options=opts, providers=providers
+        )
     self._available = {o.name for o in self._session.get_outputs()}
 
   @classmethod
@@ -179,6 +186,18 @@ class TaxonomyModelOnnx(zoo_interface.EmbeddingModel):
   def _postprocess_logits(self, raw_logits: np.ndarray) -> np.ndarray:
     return raw_logits * self.logit_slope + self.logit_intercept
 
+  def _invoke_session(
+      self, names: list[str], batch: np.ndarray
+  ) -> list[np.ndarray]:
+    """Serializes `InferenceSession.run` calls across threads."""
+    with self._run_lock:
+      raw = self._session.run(names, {self.input_name: batch})
+      # Copy outputs before releasing the lock so ONNX Runtime output buffers
+      # are returned to the session arena before another thread enters `run`.
+      copied = [np.array(val, copy=True) for val in raw]
+      del raw
+    return copied
+
   def _run_session(
       self, names: list[str], prepared_frames: np.ndarray
   ) -> dict[str, np.ndarray]:
@@ -187,16 +206,14 @@ class TaxonomyModelOnnx(zoo_interface.EmbeddingModel):
       return {}
     batch_size = self.inference_batch_size
     if batch_size is None or prepared_frames.shape[0] <= batch_size:
-      raw = self._session.run(names, {self.input_name: prepared_frames})
-      return {
-          name: np.asarray(val) for name, val in zip(names, raw, strict=True)
-      }
+      outputs = self._invoke_session(names, prepared_frames)
+      return dict(zip(names, outputs, strict=True))
     chunks: dict[str, list[np.ndarray]] = {name: [] for name in names}
     for start in range(0, prepared_frames.shape[0], batch_size):
       batch = prepared_frames[start : start + batch_size]
-      raw = self._session.run(names, {self.input_name: batch})
-      for name, val in zip(names, raw, strict=True):
-        chunks[name].append(np.asarray(val))
+      outputs = self._invoke_session(names, batch)
+      for name, val in zip(names, outputs, strict=True):
+        chunks[name].append(val)
     return {name: np.concatenate(vals, axis=0) for name, vals in chunks.items()}
 
   def batch_embed(

@@ -201,10 +201,10 @@ def generalized_mean_rank(
   # Prevent divsion by zero is num_p is zero.
   num_p = np.maximum(num_p, 1)
   num_p_above = np.cumsum((labels > 0) & label_mask, axis=-1)  # pyrefly: ignore[unsupported-operation]
-  num_n = (labels == 0).sum(axis=-1, where=label_mask)
-  num_n_above = np.cumsum((labels == 0) & label_mask, axis=-1)
+  num_n = (labels == 0).sum(axis=-1, where=label_mask)  # pyrefly: ignore[no-matching-overload]
+  num_n_above = np.cumsum((labels == 0) & label_mask, axis=-1)  # pyrefly: ignore[unsupported-operation]
 
-  gmr = num_p_above.mean(axis=-1, where=(labels == 0) & label_mask) / num_p
+  gmr = num_p_above.mean(axis=-1, where=(labels == 0) & label_mask) / num_p  # pyrefly: ignore[unsupported-operation]
   gmr_var = (num_n_above / num_n[:, None]).var(
       axis=-1, where=(labels > 0) & label_mask  # pyrefly: ignore[unsupported-operation]
   )
